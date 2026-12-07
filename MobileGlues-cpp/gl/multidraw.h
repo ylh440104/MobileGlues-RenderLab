@@ -50,6 +50,11 @@ extern "C"
         GLuint count;
     };
 
+    struct drawdispatch_compute_t {
+        GLuint drawIndex;
+        GLuint localStart;
+    };
+
     GLAPI GLAPIENTRY void glMultiDrawElementsBaseVertex(GLenum mode, GLsizei* counts, GLenum type,
                                                         const void* const* indices, GLsizei primcount,
                                                         const GLint* basevertex);

@@ -297,10 +297,13 @@ static GLuint g_scratch_ibo = 0;
 static bool g_compute_inited = false;
 static bool g_compute_failed = false;
 static GLuint g_drawcmd_ssbo = 0;
+static GLuint g_dispatch_ssbo = 0;
 static GLuint g_outputibo = 0;
 static GLuint g_compute_program = 0;
 static GLint g_element_size_loc = -1;
 static GLint g_max_compute_groups_x = 0;
+static GLint g_max_compute_groups_y = 0;
+static std::vector<drawdispatch_compute_t> g_dispatch_commands;
 
 // glMultiDraw*IndirectCount compaction
 static GLuint g_count_program = 0;
@@ -364,10 +367,13 @@ static void multidraw_check_context() {
     g_mdbv_state = md_probe_state_t::Unprobed;
     g_mda_state = md_probe_state_t::Unprobed;
     g_drawcmd_ssbo = 0;
+    g_dispatch_ssbo = 0;
     g_outputibo = 0;
+    g_dispatch_commands.clear();
     g_compute_program = 0;
     g_element_size_loc = -1;
     g_max_compute_groups_x = 0;
+    g_max_compute_groups_y = 0;
 
     g_owner_ctx_id = cur;
     LOG_D("multidraw: context changed, scratch objects invalidated")
@@ -1244,7 +1250,8 @@ layout(local_size_x = 64) in;
 layout(location = 0) uniform uint uElementSize;
 layout(std430, binding = 0) readonly buffer Input { uint in_indices[]; };
 layout(std430, binding = 1) readonly buffer DrawCmd { uvec4 drawCmd[]; };
-layout(std430, binding = 2) writeonly buffer Output { uint out_indices[]; };
+layout(std430, binding = 2) readonly buffer DispatchCmd { uvec2 dispatchCmd[]; };
+layout(std430, binding = 3) writeonly buffer Output { uint out_indices[]; };
 uint read_index(uint elementIndex) {
     if (uElementSize == 4u) return in_indices[elementIndex];
     if (uElementSize == 2u) {
@@ -1255,10 +1262,12 @@ uint read_index(uint elementIndex) {
     return (word >> ((elementIndex & 3u) * 8u)) & 0xFFu;
 }
 void main() {
-    uint draw = gl_WorkGroupID.x;
-    if (draw >= uint(drawCmd.length())) return;
-    uvec4 cmd = drawCmd[draw];
-    for (uint localIdx = gl_LocalInvocationID.x; localIdx < cmd.w; localIdx += gl_WorkGroupSize.x) {
+    uint dispatchIndex = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (dispatchIndex >= uint(dispatchCmd.length())) return;
+    uvec2 dispatch = dispatchCmd[dispatchIndex];
+    uvec4 cmd = drawCmd[dispatch.x];
+    uint localIdx = dispatch.y + gl_LocalInvocationID.x;
+    if (localIdx < cmd.w) {
         uint idx = read_index(localIdx + cmd.x);
         out_indices[cmd.z + localIdx] = idx + cmd.y;
     }
@@ -1370,6 +1379,7 @@ GLAPI GLAPIENTRY void mg_glMultiDrawElementsBaseVertex_compute(GLenum mode, GLsi
     if (!g_compute_inited) {
         LOG_D("Initializing multidraw compute pipeline...")
         GLES.glGenBuffers(1, &g_drawcmd_ssbo);
+        GLES.glGenBuffers(1, &g_dispatch_ssbo);
         GLES.glGenBuffers(1, &g_outputibo);
 
         g_compute_program = compile_compute_program(multidraw_comp_shader, "index fusion");
@@ -1387,17 +1397,23 @@ GLAPI GLAPIENTRY void mg_glMultiDrawElementsBaseVertex_compute(GLenum mode, GLsi
         if (g_compute_program == 0) {
             MD_WARN_ONCE("multidraw compute: pipeline init failed, falling back for the rest of this context");
             GLES.glDeleteBuffers(1, &g_drawcmd_ssbo);
+            GLES.glDeleteBuffers(1, &g_dispatch_ssbo);
             GLES.glDeleteBuffers(1, &g_outputibo);
             g_drawcmd_ssbo = 0;
+            g_dispatch_ssbo = 0;
             g_outputibo = 0;
+            g_dispatch_commands.clear();
             g_compute_failed = true;
             md_fall_elements_bv(md_backend_t::Compute, mode, counts, type, indices, primcount, basevertex);
             return;
         }
 
         g_max_compute_groups_x = 0;
+        g_max_compute_groups_y = 0;
         GLES.glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 0, &g_max_compute_groups_x);
-        if (g_max_compute_groups_x <= 0) g_max_compute_groups_x = 65535; // GLES 3.1 guaranteed minimum
+        GLES.glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 1, &g_max_compute_groups_y);
+        if (g_max_compute_groups_x <= 0) g_max_compute_groups_x = 65535;
+        if (g_max_compute_groups_y <= 0) g_max_compute_groups_y = 65535;
         LOG_D("multidraw compute: max work group count x = %d", g_max_compute_groups_x)
 
         g_compute_inited = true;
@@ -1427,12 +1443,25 @@ GLAPI GLAPIENTRY void mg_glMultiDrawElementsBaseVertex_compute(GLenum mode, GLsi
     }
 
     const uint64_t max_total = static_cast<uint64_t>(std::numeric_limits<GLint>::max()) / sizeof(GLuint);
-
     static thread_local std::vector<drawcmd_compute_t> drawcmds;
     const size_t draw_count = static_cast<size_t>(primcount);
     if (drawcmds.size() < draw_count) drawcmds.resize(draw_count);
+    size_t dispatch_count = 0;
+    for (GLsizei i = 0; i < primcount; ++i) {
+        const GLsizei c = counts[i] > 0 ? counts[i] : 0;
+        dispatch_count += (static_cast<uint64_t>(c) + 63u) / 64u;
+    }
+    if (dispatch_count == 0) return;
+    const uint64_t max_dispatch_groups = static_cast<uint64_t>(g_max_compute_groups_x) * static_cast<uint64_t>(g_max_compute_groups_y);
+    if (dispatch_count > max_dispatch_groups || dispatch_count > static_cast<uint64_t>(std::numeric_limits<GLsizei>::max())) {
+        MD_WARN_ONCE("multidraw compute: tiled workgroup count exceeds device limits, falling back");
+        md_fall_elements_bv(md_backend_t::Compute, mode, counts, type, indices, primcount, basevertex);
+        return;
+    }
+    if (g_dispatch_commands.size() < dispatch_count) g_dispatch_commands.resize(dispatch_count);
     uint64_t running = 0;
     size_t output_cursor = 0;
+    size_t dispatch_cursor = 0;
     for (GLsizei i = 0; i < primcount; ++i) {
         const GLsizei c = counts[i] > 0 ? counts[i] : 0;
         running += static_cast<uint64_t>(c);
@@ -1464,14 +1493,17 @@ GLAPI GLAPIENTRY void mg_glMultiDrawElementsBaseVertex_compute(GLenum mode, GLsi
         drawcmds[output_cursor].baseVertex = basevertex ? basevertex[i] : 0;
         drawcmds[output_cursor].outputStart = static_cast<GLuint>(running - static_cast<uint64_t>(c));
         drawcmds[output_cursor].count = static_cast<GLuint>(c);
+        for (GLsizei tile_start = 0; tile_start < c; tile_start += 64) {
+            g_dispatch_commands[dispatch_cursor++] = {static_cast<GLuint>(output_cursor), static_cast<GLuint>(tile_start)};
+        }
         ++output_cursor;
     }
-    if (output_cursor == 0) return;
-    if (output_cursor > static_cast<size_t>(g_max_compute_groups_x)) {
-        MD_WARN_ONCE("multidraw compute: draw group count exceeds the driver limit, falling back");
+    if (dispatch_cursor != dispatch_count || running > max_total) {
+        MD_WARN_ONCE("multidraw compute: tiled command list failed validation, falling back");
         md_fall_elements_bv(md_backend_t::Compute, mode, counts, type, indices, primcount, basevertex);
         return;
     }
+    if (output_cursor == 0) return;
     const GLuint total_indices = static_cast<GLuint>(running);
     prepareForDraw();
 
@@ -1503,7 +1535,12 @@ GLAPI GLAPIENTRY void mg_glMultiDrawElementsBaseVertex_compute(GLenum mode, GLsi
         md_fall_elements_bv(md_backend_t::Compute, mode, counts, type, indices, primcount, basevertex);
         return;
     }
-
+    if (!upload_ssbo(g_dispatch_ssbo, sizeof(drawdispatch_compute_t) * dispatch_cursor,
+                     g_dispatch_commands.data(), "dispatch command buffer")) {
+        GLES.glBindBuffer(GL_SHADER_STORAGE_BUFFER, prev_ssbo_binding);
+        md_fall_elements_bv(md_backend_t::Compute, mode, counts, type, indices, primcount, basevertex);
+        return;
+    }
     // Reallocating rather than updating is also what keeps the previous frame's
     // draw from racing this dispatch (write-after-read); do not turn this into
     // glBufferSubData without adding a fence.
@@ -1524,7 +1561,7 @@ GLAPI GLAPIENTRY void mg_glMultiDrawElementsBaseVertex_compute(GLenum mode, GLsi
     GLint prev_ssbo_base[4] = {};
     GLint64 prev_ssbo_start[4] = {};
     GLint64 prev_ssbo_size[4] = {};
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         GLES.glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, i, &prev_ssbo_base[i]);
         if (GLES.glGetInteger64i_v) {
             GLES.glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, i, &prev_ssbo_start[i]);
@@ -1533,7 +1570,7 @@ GLAPI GLAPIENTRY void mg_glMultiDrawElementsBaseVertex_compute(GLenum mode, GLsi
     }
 
     auto restore_ssbo_bindings = [&]() {
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 4; ++i) {
             // glBindBufferBase is equivalent to binding the whole buffer, so a
             // sub-range binding has to be restored as a range or it silently
             // widens to the entire buffer.
@@ -1550,7 +1587,8 @@ GLAPI GLAPIENTRY void mg_glMultiDrawElementsBaseVertex_compute(GLenum mode, GLsi
 
     GLES.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ibo);
     GLES.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, g_drawcmd_ssbo);
-    GLES.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, g_outputibo);
+    GLES.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, g_dispatch_ssbo);
+    GLES.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, g_outputibo);
 
     // Both stay driver queries. gl/gl.cpp's ANGLE depth-clear triangle leaves the
     // driver on program 0 and, the first time it runs in a context, on
@@ -1568,8 +1606,10 @@ GLAPI GLAPIENTRY void mg_glMultiDrawElementsBaseVertex_compute(GLenum mode, GLsi
         GLES.glUniform1ui(g_element_size_loc, elementSize);
     }
 
-    const uint64_t groups = static_cast<uint64_t>(output_cursor);
-    if (groups > static_cast<uint64_t>(g_max_compute_groups_x)) {
+    const uint64_t groups = static_cast<uint64_t>(dispatch_count);
+    const uint64_t group_x = std::min<uint64_t>(groups, static_cast<uint64_t>(g_max_compute_groups_x));
+    const uint64_t group_y = (groups + group_x - 1u) / group_x;
+    if (group_y > static_cast<uint64_t>(g_max_compute_groups_y)) {
         MD_WARN_ONCE("multidraw compute: work group count exceeds the limit, falling back");
         restore_ssbo_bindings();
         GLES.glUseProgram(static_cast<GLuint>(prev_program));
@@ -1579,7 +1619,7 @@ GLAPI GLAPIENTRY void mg_glMultiDrawElementsBaseVertex_compute(GLenum mode, GLsi
 
     LOG_D("Dispatch compute")
     mg_md_drain();
-    GLES.glDispatchCompute(static_cast<GLuint>(groups), 1, 1);
+    GLES.glDispatchCompute(static_cast<GLuint>(group_x), static_cast<GLuint>(group_y), 1);
     const GLenum dispatch_err = mg_md_check();
     if (dispatch_err != GL_NO_ERROR) {
         MD_WARN_ONCE("multidraw compute: glDispatchCompute failed with 0x%04x, disabling compute mode",
