@@ -2,35 +2,35 @@
 
 MobileGlues RenderLab is an experimental rendering-core fork for exploring faster OpenGL ES execution paths on mobile GPUs, with Minecraft Java rendering as a primary workload.
 
-The first experiment replaces MobileGlues' Compute MultiDraw index-fusion dispatch. The upstream path launches work across the fused index stream and searches for the source draw per output index. This branch assigns one 64-thread compute workgroup to each non-empty draw, so lanes cooperate over that draw's indices without a per-index binary search. It also compacts empty draws out of the command stream and removes the prefix-sum SSBO from this path.
+The first experiment rewrites the Compute MultiDraw index-fusion path. The current upstream algorithm starts one invocation per output index and searches the draw-prefix table to find the source draw. This branch assigns one 64-thread workgroup to each non-empty draw. Each lane processes indices from that draw in a strided loop, so the hot path no longer does a per-index binary search; the command stream is compacted and the prefix-sum SSBO is removed.
 
-This is a research fork, not a performance claim. The new path has passed host-side C++ syntax checks, GLSL compute-shader validation, focused mapping checks for 8-, 16-, and 32-bit indices, and the existing MobileGlues host test suite. It has not yet been built with the Android NDK or measured on a mobile GPU. Workgroup-per-draw may help when draws contain enough indices; workloads with many tiny draws may not benefit. Keep the upstream backend available for comparison until device benchmarks confirm the result.
+This is a research fork, not a performance claim. Host-side C++ syntax checks, GLSL compute-shader validation, 63 focused index-mapping checks, and the existing host test suite pass. No Android NDK library or mobile GPU result is available yet. The new path may be faster for larger draws and slower when a frame contains many tiny draws. Keep the existing selectable backends for A/B measurement until device benchmarks confirm its value.
 
-## Repository contents
+## Repository layout
 
-- `MobileGlues-cpp/`: renderer implementation and upstream project structure.
-- `MobileGlues-cpp/gl/multidraw.cpp`: rewritten Compute MultiDraw shader and dispatch path.
-- `MobileGlues-cpp/gl/multidraw.h`: expanded per-draw command record used by the compute shader.
-- `MobileGlues-cpp/tests/`: upstream host-side tests.
-- `MobileGlues-cpp/3rdparty/` and `MobileGlues-cpp/include/ska/`: pinned third-party source dependencies needed to build the core.
+- `MobileGlues-cpp/`: rendering core, shader conversion, EGL/GLES compatibility and tests.
+- `MobileGlues-cpp/gl/multidraw.cpp`: Compute MultiDraw shader and dispatch experiment.
+- `MobileGlues-cpp/gl/multidraw.h`: packed command record shared by CPU and compute shader.
+- `MobileGlues-cpp/tests/`: upstream host checks and the added rewrite-contract check.
+- `MobileGlues-cpp/3rdparty/`: upstream-pinned glslang, SPIRV-Cross, xxhash and Perfetto sources.
 
-## Current experiment
+## Build and test
 
-The rewritten path preserves the existing guards and fallback behavior for unsupported primitive modes, primitive restart, invalid element-buffer ranges, and driver workgroup limits. It compacts non-empty draw commands, uploads one command record per active draw, dispatches one workgroup per active draw, and performs one fused indexed draw after the compute barrier.
-
-No application integration or Android AAR is included yet. This repository is intended for iterative source experiments and repeatable renderer benchmarks before any launcher adopts a change.
-
-## Checks run
-
-Run the existing host checks with:
+Run the host checks from the native core directory:
 
 ```
 cd MobileGlues-cpp
 sh tests/run.sh
 ```
 
-The compute shader can be checked with a GLSL ES 3.1-capable validator. The native path should also be compiled with the Android NDK and tested on target devices before being used in a release build.
+The Android library build uses the root Gradle Android library project and its CMake configuration. Match the Android NDK version in `build.gradle.kts`, initialize the Git submodules, then build the `assembleRelease` variant. The native library has not yet been built or packaged for Android in this experiment.
+
+Validate the shader independently with a GLSL ES 3.1 compute-shader validator. Before using it in a launcher build, compare the original and rewritten MultiDraw backends on the same device, game version, world, render distance, resolution, mods and thermal state. Record frame-time percentiles and GPU/CPU utilization, not only a short peak-FPS sample.
+
+## Scope and limits
+
+This fork changes only the Compute MultiDraw index-rebasing path. It does not rewrite the entire renderer, bypass shader translation, or claim a universal speedup. The host checks establish compilation and command-to-output mapping; they do not replace Android NDK builds, driver validation, correctness testing with Minecraft and mods, or on-device performance measurements.
 
 ## License
 
-MobileGlues RenderLab follows the upstream MobileGlues LGPL-2.1 license. Third-party components retain their own licenses; see `LICENSE`, `MobileGlues-cpp/3rdparty/`, and the vendored dependency notices.
+MobileGlues RenderLab follows LGPL-2.1. Third-party components retain their respective licenses; see `LICENSE` and the notices shipped with their source trees.
