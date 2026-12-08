@@ -10,6 +10,7 @@
 #include "../egl/context.h"
 #include <mutex>
 #include <memory>
+#include <array>
 #include <ska/flat_hash_map.hpp>
 #include "GLES3/gl32.h"
 
