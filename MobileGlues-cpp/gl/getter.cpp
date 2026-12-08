@@ -11,7 +11,6 @@
 #include "buffer.h"
 #include "texture.h"
 #include <string>
-#include <format>
 #include <vector>
 #include <random>
 #include "FSR1/FSR1.h"
