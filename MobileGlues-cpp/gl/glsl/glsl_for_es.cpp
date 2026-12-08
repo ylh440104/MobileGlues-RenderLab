@@ -482,7 +482,7 @@ static inline void inject_temporal_filter(std::string& glsl) {
 
     const std::regex uniformRegex(
         R"(^\s*(?:layout\s*\([^)]*\)\s*)?uniform\s+\w+(?:\s*\[\s*\d+\s*\])?\s+\w+(?:\s*\[\s*\d+\s*\])?\s*;.*$)",
-        std::regex::ECMAScript | std::regex::multiline);
+        std::regex::ECMAScript);
     std::sregex_iterator it(glsl.begin(), glsl.end(), uniformRegex);
     std::sregex_iterator end;
     size_t insertPos = 0;
