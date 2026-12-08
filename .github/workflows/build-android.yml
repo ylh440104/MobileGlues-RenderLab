@@ -34,11 +34,12 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Accept Android SDK licenses and install Android SDK
-        run: yes | sdkmanager --licenses >/dev/null
-
-      - name: Install Android build components
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'cmake;3.22.1' 'ndk;27.3.13750724'
+      - name: Set up Android SDK and install packages
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35,build-tools;35.0.0,cmake;3.22.1,ndk;27.3.13750724'
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
 
       - name: Build arm64-v8a release AAR
         run: gradle assembleRelease --no-daemon
@@ -47,6 +48,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: MobileGlues-Android-arm64-v8a-${{ github.sha }}
-          path: build/outputs/aar/*.aar
+          path: MobileGlues-cpp/build/outputs/aar/*.aar
           if-no-files-found: error
           retention-days: 30
