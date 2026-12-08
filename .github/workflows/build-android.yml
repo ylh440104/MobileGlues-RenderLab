@@ -1,0 +1,52 @@
+name: Build MobileGlues for Android
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android build components
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'cmake;3.22.1' 'ndk;27.3.13750724'
+
+      - name: Build arm64-v8a Android library
+        run: gradle assembleRelease --no-daemon
+
+      - name: Upload Android AAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: MobileGlues-Android-arm64-v8a-${{ github.sha }}
+          path: MobileGlues-cpp/build/outputs/aar/*.aar
+          if-no-files-found: error
+          retention-days: 30
